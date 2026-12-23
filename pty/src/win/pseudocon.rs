@@ -50,11 +50,12 @@ fn load_conpty() -> ConPtyFuncs {
     // We prefer to use a sideloaded conpty.dll and openconsole.exe host deployed
     // alongside the application.  We check for this after checking for kernel
     // support so that we don't try to proceed and do something crazy.
-    if let Ok(sideloaded) = ConPtyFuncs::open(Path::new("conpty.dll")) {
-        sideloaded
-    } else {
-        kernel
-    }
+    // The full path keeps LoadLibrary from searching the current directory and
+    // the PATH, where anyone could have put a dll of that name.
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| ConPtyFuncs::open(&exe.with_file_name("conpty.dll")).ok())
+        .unwrap_or(kernel)
 }
 
 /// A conpty implementation, and how to create pseudo consoles with it.
