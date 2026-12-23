@@ -10,7 +10,7 @@ use std::io::Error as IoError;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::{mem, ptr};
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, S_OK};
@@ -57,12 +57,51 @@ fn load_conpty() -> ConPtyFuncs {
     }
 }
 
+/// A conpty implementation, and how to create pseudo consoles with it.
+#[derive(Clone)]
+struct ConPty {
+    funcs: Arc<ConPtyFuncs>,
+    extra_flags: u32,
+}
+
 lazy_static! {
-    static ref CONPTY: ConPtyFuncs = load_conpty();
+    static ref DEFAULT_CONPTY: ConPty = ConPty {
+        funcs: Arc::new(load_conpty()),
+        extra_flags: 0,
+    };
+    static ref SELECTED_CONPTY: Mutex<Option<ConPty>> = Mutex::new(None);
+}
+
+/// Use the `conpty.dll` at `path` for the pseudo consoles created from now on.
+///
+/// The matching `OpenConsole.exe` must be in the same directory. Pseudo
+/// consoles that already exist keep the library they were created with.
+///
+/// `extra_flags` are passed to `CreatePseudoConsole` in addition to the usual
+/// ones. The flags that a redistributable `conpty.dll` knows depend on its
+/// version; see `winconpty.h` in the Windows Terminal repository.
+pub fn set_conpty_path(path: &Path, extra_flags: u32) -> Result<(), shared_library::LoadingError> {
+    let funcs = Arc::new(ConPtyFuncs::open(path)?);
+    SELECTED_CONPTY
+        .lock()
+        .unwrap()
+        .replace(ConPty { funcs, extra_flags });
+    Ok(())
+}
+
+/// Undo `set_conpty_path` for the pseudo consoles created from now on.
+pub fn clear_conpty_path() {
+    SELECTED_CONPTY.lock().unwrap().take();
+}
+
+fn current_conpty() -> ConPty {
+    let selected = SELECTED_CONPTY.lock().unwrap().clone();
+    selected.unwrap_or_else(|| DEFAULT_CONPTY.clone())
 }
 
 pub struct PseudoCon {
     con: HPCON,
+    funcs: Arc<ConPtyFuncs>,
 }
 
 unsafe impl Send for PseudoCon {}
@@ -70,21 +109,23 @@ unsafe impl Sync for PseudoCon {}
 
 impl Drop for PseudoCon {
     fn drop(&mut self) {
-        unsafe { (CONPTY.ClosePseudoConsole)(self.con) };
+        unsafe { (self.funcs.ClosePseudoConsole)(self.con) };
     }
 }
 
 impl PseudoCon {
     pub fn new(size: COORD, input: FileDescriptor, output: FileDescriptor) -> Result<Self, Error> {
         let mut con: HPCON = INVALID_HANDLE_VALUE;
+        let ConPty { funcs, extra_flags } = current_conpty();
         let result = unsafe {
-            (CONPTY.CreatePseudoConsole)(
+            (funcs.CreatePseudoConsole)(
                 size,
                 input.as_raw_handle(),
                 output.as_raw_handle(),
                 PSEUDOCONSOLE_INHERIT_CURSOR
                     | PSEUDOCONSOLE_RESIZE_QUIRK
-                    | PSEUDOCONSOLE_WIN32_INPUT_MODE,
+                    | PSEUDOCONSOLE_WIN32_INPUT_MODE
+                    | extra_flags,
                 &mut con,
             )
         };
@@ -93,11 +134,11 @@ impl PseudoCon {
             "failed to create pseudo console: HRESULT {}",
             result
         );
-        Ok(Self { con })
+        Ok(Self { con, funcs })
     }
 
     pub fn resize(&self, size: COORD) -> Result<(), Error> {
-        let result = unsafe { (CONPTY.ResizePseudoConsole)(self.con, size) };
+        let result = unsafe { (self.funcs.ResizePseudoConsole)(self.con, size) };
         ensure!(
             result == S_OK,
             "failed to resize console to {}x{}: HRESULT: {}",
@@ -169,5 +210,39 @@ impl PseudoCon {
         Ok(WinChild {
             proc: Mutex::new(proc),
         })
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::{native_pty_system, PtySize};
+
+    /// The selection is shared by the whole process, so one test does it all.
+    #[test]
+    fn select_conpty() {
+        assert!(set_conpty_path(Path::new("no-such-conpty.dll"), 0).is_err());
+        assert!(
+            SELECTED_CONPTY.lock().unwrap().is_none(),
+            "a library that does not load leaves the selection alone"
+        );
+
+        // kernel32 exports the same functions, so it can stand in for a
+        // redistributable.
+        set_conpty_path(Path::new("kernel32.dll"), 0).unwrap();
+        let selected = current_conpty();
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+
+        clear_conpty_path();
+        assert!(!Arc::ptr_eq(&selected.funcs, &current_conpty().funcs));
+
+        // The existing pty still works with the library that made it.
+        pair.master
+            .resize(PtySize {
+                rows: 30,
+                cols: 100,
+                ..PtySize::default()
+            })
+            .unwrap();
     }
 }
